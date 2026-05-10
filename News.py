@@ -1,0 +1,639 @@
+import os
+import re
+import time
+import wave
+import glob
+import subprocess
+import psutil
+import cv2
+import contextlib
+import collections
+from dotenv import load_dotenv
+from google import genai
+
+load_dotenv()
+from google.genai import types
+from google.genai.types import GenerateContentConfig, Modality
+from PIL import Image, ImageDraw, ImageFont
+from io import BytesIO
+from moviepy import (ImageClip, AudioFileClip, VideoFileClip,
+                     TextClip, CompositeVideoClip, VideoClip,
+                     ColorClip)
+import numpy as np
+import textwrap
+import random
+import whisper  # OpenAI Whisper for word timestamps
+import math
+
+
+
+# ==============================================================================
+# CONFIGURATION OPTIONS
+# ==============================================================================
+APPLY_IMAGE_ENHANCEMENTS = False
+MAX_IMAGE_GEN_RETRIES = 3
+WHISPER_MODEL_SIZE = "base"  # Options: tiny, base, small, medium, large
+# ==============================================================================
+
+
+
+# Individual Effect Controls
+APPLY_CLAHE_ENHANCEMENT = False      # CLAHE contrast enhancement
+APPLY_VIGNETTE_EFFECT = False        # Dark edges vignette
+APPLY_ZOOM_PAN_EFFECTS = True       # Dynamic zoom and pan
+APPLY_COLOR_SATURATION = False       # Color vibrancy boost
+APPLY_BRIGHTNESS_CONTRAST = False    # Brightness/contrast adjustment
+APPLY_SHARPENING_FILTER = True      # Edge sharpening
+# ==============================================================================
+
+
+# Initialize client
+def initialize_client():
+    return genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+
+
+# List of stories (each with a name and text)
+
+# # List of stories (each with a name and text)
+STORIES = [
+    {
+        "name": "news1",
+        "text": """
+Say with urgent curiosity: "What happens when a neighboring nation's government collapses overnight, and its leader flees across the border seeking refuge?"
+Say with escalating tension: "Today, that question becomes reality as Bangladesh's Prime Minister, Sheikh Hasina, resigns amid violent protests and escapes to India, landing at the Hindon airbase under Indian protection."
+Say with dramatic impact: "Her sprawling home in Dhaka was looted by protesters, who took selfies on her furniture, signaling the chaotic end of her 15-year rule and the rise of a military-backed interim government."
+Say with strategic gravity: "In response, India has been thrust into a high-stakes geopolitical drama, immediately placing its borders on high alert and suspending all train and flight services to Bangladesh."
+Say with a tone of uncertainty: "As National Security Advisor Ajit Doval receives the former Prime Minister, New Delhi must now navigate a delicate new relationship with a neighbor in turmoil, its stability critical to regional peace."
+Say with suspenseful insight: "The 'Iron Lady' of Bangladesh is now a refugee, and India's diplomatic and security apparatus faces one of its most critical tests in recent memory."
+Say with a thought-provoking question: "With a foreign hand suspected behind the unrest, how will India's next move shape the future of South Asia? The world watches."
+"""
+    },
+    {
+        "name": "news2",
+        "text": """
+Say with somber inquiry: "How does a community hold onto hope when the very earth beneath it has unleashed an unimaginable tragedy, swallowing hundreds of lives in its wake?"
+Say with heartbreaking gravity: "In Wayanad, Kerala, this is the grim reality as rescue operations enter their seventh day, with the death toll from the devastating landslides climbing to a staggering 308."
+Say with a sense of urgent struggle: "Amid the relentless rain and mud, rescue teams work tirelessly, while the district administration has begun the heart-wrenching task of conducting mass burials for victims who cannot be identified."
+Say with rising indignation: "Union Minister Bhupender Yadav has pointed to a man-made cause behind nature's fury, stating the disaster is a direct result of illegal human expansion and rampant mining in the eco-sensitive region."
+Say with profound sorrow: "Entire tribal communities have been displaced, their homes and histories wiped out in an instant, even as officials work to confirm their safety amidst the chaos."
+Say with a call for accountability: "As the nation grieves, the tragedy of Wayanad serves as a horrifying reminder that when warnings are ignored, the cost is measured in human lives."
+Say with a plea for reflection: "Beyond the rescue, the question remains: When will we learn to respect the balance of nature before it's too late?"
+"""
+    }
+]
+
+
+# --- AUDIO GENERATION ---
+def save_wave_file(filename, pcm, channels=1, rate=24000, sample_width=2):
+    with wave.open(filename, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(rate)
+        wf.writeframes(pcm)
+
+
+def generate_audio(client, story_name, story_text, output_dir):
+    """
+    Generates an audio file with a name based on the story_name.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    # CORRECTED: The wav_path is now unique to the story name.
+    wav_path = os.path.join(output_dir, f"{story_name}.wav")
+    
+    response = client.models.generate_content(
+        model="gemini-2.5-flash-preview-tts",
+        contents=story_text,
+        config=types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name='Rasalgethi')
+                )
+            )
+        )
+    )
+    audio_data = response.candidates[0].content.parts[0].inline_data.data
+    save_wave_file(wav_path, audio_data)
+    print(f"Audio file generated: {wav_path}")
+    return wav_path
+
+
+# --- WHISPER WORD TIMING ANALYSIS ---
+def get_word_timestamps_whisper(audio_path):
+    """
+    Use OpenAI Whisper to get precise word-level timestamps
+    """
+    print(f"\n--- Analyzing audio with Whisper ({WHISPER_MODEL_SIZE} model) ---")
+    
+    model = whisper.load_model(WHISPER_MODEL_SIZE)
+    result = model.transcribe(audio_path, word_timestamps=True, verbose=True)
+    
+    word_timings = []
+    sentence_timings = []
+    
+    for segment in result["segments"]:
+        segment_words = []
+        segment_text = segment["text"].strip()
+        
+        for word_info in segment.get("words", []):
+            word_data = {
+                "word": word_info["word"].strip(),
+                "start": word_info["start"],
+                "end": word_info["end"],
+                "confidence": word_info.get("confidence", 1.0)
+            }
+            word_timings.append(word_data)
+            segment_words.append(word_data)
+        
+        sentence_timings.append({
+            "text": segment_text,
+            "words": segment_words,
+            "start": segment["start"],
+            "end": segment["end"],
+            "duration": segment["end"] - segment["start"]
+        })
+    
+    print(f"Whisper found {len(word_timings)} words in {len(sentence_timings)} segments")
+    for i, word in enumerate(word_timings[:10]):
+        print(f"  Word {i+1}: '{word['word']}' ({word['start']:.2f}s - {word['end']:.2f}s)")
+    
+    return word_timings, sentence_timings
+
+
+# --- STORY PARSING ---
+def parse_story(story_text):
+    sentences = []
+    for line in story_text.strip().split('\n'):
+        if not line.strip(): 
+            continue
+        clean_line = re.sub(r'^Say [^:]+: ?[""]?', '', line).strip('""')
+        sentences.append({
+            "text": clean_line, 
+            "word_count": len(clean_line.split())
+        })
+    return sentences
+
+
+# --- IMAGE GENERATION ---
+def generate_image_prompts(client, sentence, full_story, sentence_idx, num_variations=4):
+    context = f"""
+    You are the creative director for a cutting-edge digital media house that delivers the daily news as viral, engaging short-form videos (reels/shorts). Your goal is to create a powerful, scroll-stopping image that encapsulates the essence of a news headline.
+
+    Your task is to transform the following news headline into a single, compelling image prompt:
+
+    "{sentence}"
+
+    The headline is part of a larger news report. Use the full report context to ensure the image is factually and tonally appropriate:
+
+    --- FULL REPORT CONTEXT ---
+    {full_story}
+    --- END CONTEXT ---
+
+    The current story is based on headline #{sentence_idx}. Your image prompt must generate a photo-realistic, high-impact image suitable for a news reel. It should be immediately understandable and emotionally engaging, designed to stop a user from scrolling. Think like a photojournalist capturing a pivotal moment.
+
+    Now, based on all of the above, output **only** the final image prompt. Do not include any other text, explanations, or quotes.
+
+    **Image Prompt:**
+    
+    "A hyper-realistic, high-impact 8K photojournalistic image, 9:16 aspect ratio, perfect for a viral news reel. The style is modern and clean, with the gravitas of a documentary still.
+
+    **Subject & Action:** Clearly define the key subjects and the core action of the news event described in the sentence. Capture their authentic expressions and body language in a decisive moment.
+
+    **Cinematography & Composition:**
+    - **Camera Shot:** Think like a photojournalist. Specify the shot type that best tells the story (e.g., a wide shot showing the scale of an event, an intimate over-the-shoulder shot, a dramatic low-angle shot to convey power or vulnerability).
+    - **Lens & Focus:** Use a realistic lens choice (e.g., a 35mm prime lens for a classic, grounded feel, or a telephoto lens to capture a distant subject). Employ a shallow depth of field to isolate the key subject from the background.
+    - **Lighting:** The lighting must feel authentic to the scene. Is it the harsh glare of emergency vehicle lights at night? The soft, natural light of an outdoor event? The controlled lighting of a laboratory?
+    - **Color Grade:** Specify a modern, professional color grade. It could be a high-contrast, slightly desaturated look for dramatic news, or a clean, vibrant palette for positive or tech-related stories.
+
+    **Environment & Details:**
+    - **Setting:** Describe the location with journalistic detail. What does the environment look like? Are there specific, authentic details that ground the scene in reality?
+    - **Atmosphere:** Convey the mood of the scene. Is the air thick with smoke, filled with the buzz of a crowd, or tense with silence?
+
+    **Dynamic Elements for Reels:**
+    - **Motion:** Suggest a sense of captured movement. Is there motion blur on a passing vehicle? Is a person's hair being blown by the wind? Are digital particles or data streams visible in the air for tech stories? This makes the still image feel more alive.
+
+    **MUST-HAVE DETAILS:**
+    - 9:16 aspect ratio
+
+
+    Example Prompt Structure:
+    "A 9:16 hyper-realistic photo of a female scientist, her face lit by a computer screen showing complex data, a look of awe and breakthrough on her face. Low-angle shot, making her look heroic. The laboratory around her is filled with sleek, modern equipment, slightly out of focus. The lighting is sterile and cool, dominated by the blue glow of the monitor. Color grade is clean and futuristic. In the air, holographic data streams seem to float, adding a dynamic, high-tech feel. This image captures a moment of profound scientific discovery."
+    """
+    
+    variation_types = [
+        "a different camera angle (e.g., high-angle, Dutch angle, point-of-view shot)",
+        "an alternate character pose or a more intense emotional expression",
+        "a dramatic shift in lighting (e.g., from day to night, or from natural to magical light)",
+        "a focus on a different element of the scene (e.g., a close-up on a key object)",
+        "a more abstract or surrealist interpretation of the scene"
+    ]
+    
+    prompts = []
+    for i in range(num_variations):
+        variation = variation_types[i % len(variation_types)]
+        variation_instruction = f"""
+        Variation {i+1}: 
+        - Create a unique and compelling composition using {variation}.
+        - Maintain the core narrative and emotional tone of the sentence.
+        - Ensure the visual style is consistent with a high-end cinematic production.
+        """
+        full_prompt = context + variation_instruction
+        prompt_response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=full_prompt
+        )
+        cleaned_prompt = prompt_response.text.strip().replace("Image Prompt:", "").strip()
+        prompts.append(cleaned_prompt)
+    
+    return prompts
+
+
+
+def generate_images(client, sentences_data, full_story, output_dir, variations_per_sentence=3):
+    os.makedirs(output_dir, exist_ok=True)
+    image_paths = []
+    
+    for idx, sentence_info in enumerate(sentences_data, start=1):
+        sentence, word_count = sentence_info['text'], sentence_info['word_count']
+        prompts = generate_image_prompts(client, sentence, full_story, sentence_idx=idx, num_variations=variations_per_sentence)
+        
+        for v_idx, prompt in enumerate(prompts, start=1):
+            for attempt in range(MAX_IMAGE_GEN_RETRIES):
+                try:
+                    print(f"Generating image {idx}.{v_idx} (Attempt {attempt+1}): {prompt[:100]}...")
+                    image_response_content = client.models.generate_content(
+                        model="gemini-2.0-flash-preview-image-generation",
+                        contents=prompt,
+                        config=GenerateContentConfig(response_modalities=[Modality.TEXT, Modality.IMAGE])
+                    )
+                    
+                    for part in image_response_content.candidates[0].content.parts:
+                        if part.inline_data:
+                            img = Image.open(BytesIO(part.inline_data.data))
+                            img_path = os.path.join(output_dir, f"{idx}_{v_idx}_{word_count}.png")
+                            img.save(img_path)
+                            image_paths.append(img_path)
+                            print(f"Saved: {img_path}")
+                            break
+                    break
+                except Exception as e:
+                    print(f"Error on attempt {attempt+1}: {str(e)}")
+                    if attempt < MAX_IMAGE_GEN_RETRIES - 1: 
+                        time.sleep(2)
+                    else: 
+                        print(f"!! FAILED to generate image {idx}.{v_idx}. Skipping.")
+            time.sleep(1)
+    
+    print(f"Generated {len(image_paths)}/{len(sentences_data)*variations_per_sentence} images")
+    return image_paths
+
+
+# --- UTILITY FUNCTIONS ---
+def kill_ffmpeg_processes():
+    for proc in psutil.process_iter(['name']):
+        try:
+            if proc.info['name'] and 'ffmpeg' in proc.info['name'].lower():
+                proc.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied): 
+            continue
+
+
+
+def get_image_for_time(current_time, sentence_timings, image_folder):
+    image_files = sorted(
+        [os.path.join(image_folder, f) for f in os.listdir(image_folder) if f.endswith('.png')],
+        key=lambda f: (int(os.path.basename(f).split('_')[0]), int(os.path.basename(f).split('_')[1]))
+    )
+
+    if not image_files:
+        print("Warning: No images found in the specified folder.")
+        return None
+
+    current_sentence_info = None
+    sentence_idx_for_images = 1
+    for i, sentence_info in enumerate(sentence_timings):
+        if sentence_info['start'] <= current_time < sentence_info['end']:
+            current_sentence_info = sentence_info
+            sentence_idx_for_images = i + 1
+            break
+    
+    if current_sentence_info is None and current_time > 0:
+        if sentence_timings:
+            current_sentence_info = sentence_timings[-1]
+            sentence_idx_for_images = len(sentence_timings)
+        else:
+            return image_files[0]
+
+    sentence_images = [
+        img for img in image_files 
+        if os.path.basename(img).startswith(f"{sentence_idx_for_images}_")
+    ]
+
+    if not sentence_images:
+        return image_files[0]
+
+    sentence_duration = current_sentence_info['end'] - current_sentence_info['start']
+    image_count = len(sentence_images)
+    
+    if sentence_duration <= 0 or image_count == 0:
+        return sentence_images[0] if sentence_images else image_files[0]
+
+    duration_per_image = sentence_duration / image_count
+    time_into_sentence = current_time - current_sentence_info['start']
+    image_index = math.floor(time_into_sentence / duration_per_image)
+    image_index = max(0, min(image_index, image_count - 1))
+
+    return sentence_images[image_index]
+
+
+def create_video_with_whisper_timing(audio_path, word_timings, sentence_timings, image_folder, output_path):
+    print("\n--- Creating Video with Whisper Word Timing ---")
+    print(f"Effects enabled: CLAHE={APPLY_CLAHE_ENHANCEMENT}, Vignette={APPLY_VIGNETTE_EFFECT}, Zoom/Pan={APPLY_ZOOM_PAN_EFFECTS}")
+    print(f"                 Saturation={APPLY_COLOR_SATURATION}, Brightness={APPLY_BRIGHTNESS_CONTRAST}, Sharpening={APPLY_SHARPENING_FILTER}")
+
+    frame_size, fps = (1080, 1920), 24
+    font_path = os.getenv("FONT_PATH", "fonts/YatraOne-Regular.ttf")
+    base_font_size, fill_color, stroke_color, stroke_width = 90, (255, 255, 255), (0, 0, 0), 5
+    vertical_position = frame_size[1] // 2 + 150
+    zoom_rate, pan_direction = 1.05, 1
+    popup_duration, popup_scale_factor = 0.3, 1.3
+
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    out = cv2.VideoWriter(output_path, fourcc, fps, frame_size)
+
+    try:
+        base_font = ImageFont.truetype(font_path, base_font_size)
+    except IOError:
+        print(f"Warning: Font not found at {font_path}. Using default font.")
+        base_font = ImageFont.load_default()
+
+    vignette = None
+    if APPLY_VIGNETTE_EFFECT:
+        print("Creating vignette effect...")
+        vignette = np.zeros((frame_size[1], frame_size[0], 3), dtype="uint8")
+        radius = np.sqrt(((frame_size[1]/2)**2) + ((frame_size[0]/2)**2))
+        for i in range(frame_size[1]):
+            for j in range(frame_size[0]):
+                dist = np.sqrt((i-frame_size[1]/2)**2 + (j-frame_size[0]/2)**2)
+                vignette[i, j] = int(255 * (dist / radius) ** 2.0)
+        vignette = cv2.bitwise_not(vignette)
+        vignette = cv2.GaussianBlur(vignette, (151, 151), 0)
+
+    with contextlib.closing(AudioFileClip(audio_path)) as audio_clip_for_duration:
+        total_duration = audio_clip_for_duration.duration
+
+    current_time = 0.0
+    frame_duration = 1.0 / fps
+    frame_count = 0
+    
+    while current_time < total_duration:
+        current_word_info = None
+        for word_info in word_timings:
+            if word_info['start'] <= current_time < word_info['end']:
+                current_word_info = word_info
+                break
+
+        image_path = get_image_for_time(current_time, sentence_timings, image_folder)
+
+        if image_path and os.path.exists(image_path):
+            raw_image = Image.open(image_path)
+            
+            if APPLY_ZOOM_PAN_EFFECTS:
+                sentence_start, sentence_duration = 0, 1.0
+                for sentence_info in sentence_timings:
+                    if sentence_info['start'] <= current_time < sentence_info['end']:
+                        sentence_start, sentence_duration = sentence_info['start'], sentence_info['duration']
+                        break
+                
+                time_in_sentence = current_time - sentence_start
+                progress = time_in_sentence / max(sentence_duration, 0.1) if sentence_duration > 0 else 0
+                
+                current_zoom = 1 + (zoom_rate - 1) * progress
+                new_width, new_height = int(raw_image.width / current_zoom), int(raw_image.height / current_zoom)
+                
+                pan = (hash(image_path) % 2 - 0.5) * 2 * pan_direction
+                pan_x = int((raw_image.width - new_width)/2 * (1 + pan * progress))
+                pan_y = int((raw_image.height - new_height)/2)
+                
+                pan_x = max(0, min(pan_x, raw_image.width - new_width))
+                pan_y = max(0, min(pan_y, raw_image.height - new_height))
+                
+                cropped_image = raw_image.crop((pan_x, pan_y, pan_x + new_width, pan_y + new_height))
+                resized_image = cropped_image.resize(frame_size, Image.LANCZOS)
+            else:
+                resized_image = raw_image.resize(frame_size, Image.LANCZOS)
+
+            current_image_cv = cv2.cvtColor(np.array(resized_image), cv2.COLOR_RGB2BGR)
+        else:
+            current_image_cv = np.zeros((frame_size[1], frame_size[0], 3), dtype=np.uint8)
+
+        frame = current_image_cv.copy()
+
+        if APPLY_CLAHE_ENHANCEMENT:
+            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            l, a, b = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(6, 6))
+            cl = clahe.apply(l)
+            frame = cv2.cvtColor(cv2.merge((cl, a, b)), cv2.COLOR_LAB2BGR)
+        if APPLY_BRIGHTNESS_CONTRAST:
+            frame = cv2.convertScaleAbs(frame, alpha=1.1, beta=10)
+        if APPLY_COLOR_SATURATION:
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            hsv[:, :, 1] = cv2.multiply(hsv[:, :, 1], 1.2)
+            frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        if APPLY_SHARPENING_FILTER:
+            kernel = np.array([[-1,-1,-1], [-1,9,-1], [-1,-1,-1]])
+            frame = cv2.filter2D(frame, -1, kernel)
+        if APPLY_VIGNETTE_EFFECT and vignette is not None:
+            frame = cv2.addWeighted(frame, 0.65, vignette, 0.35, 0)
+
+        if current_word_info:
+            current_word = current_word_info['word']
+            time_in_word = current_time - current_word_info['start']
+            
+            font_scale = 1.0
+            if time_in_word < popup_duration:
+                scale_progress = time_in_word / popup_duration
+                font_scale = popup_scale_factor - (popup_scale_factor - 1.0) * scale_progress
+            
+            try:
+                animated_font = ImageFont.truetype(font_path, int(base_font_size * font_scale))
+            except IOError:
+                animated_font = ImageFont.load_default()
+            
+            pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            draw = ImageDraw.Draw(pil_img)
+            bbox = draw.textbbox((0, 0), current_word, font=animated_font, stroke_width=stroke_width)
+            x = (frame_size[0] - (bbox[2] - bbox[0])) / 2
+            y = vertical_position - ((bbox[3] - bbox[1]) / 2)
+            
+            draw.text((x, y), current_word, font=animated_font, fill=fill_color,
+                      stroke_width=stroke_width, stroke_fill=stroke_color, align="center")
+            
+            frame = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+
+        out.write(frame)
+        current_time += frame_duration
+        frame_count += 1
+        
+        if frame_count % (fps * 5) == 0:
+            print(f"  Processing: {current_time:.1f}s / {total_duration:.1f}s")
+
+    out.release()
+    print(f"Video frames completed: {frame_count} frames created.")
+    
+    print("Combining video with audio using a more robust method...")
+    time.sleep(1)
+
+    video_clip, audio_clip_to_add, final_clip = None, None, None
+    try:
+        video_clip = VideoFileClip(output_path)
+        audio_clip_to_add = AudioFileClip(audio_path)
+
+        if audio_clip_to_add.duration > video_clip.duration:
+            print(f"Audio duration ({audio_clip_to_add.duration:.2f}s) is longer than video duration ({video_clip.duration:.2f}s). Trimming audio.")
+            audio_clip_to_add = audio_clip_to_add.subclipped(0, video_clip.duration)
+        
+        final_clip = video_clip.with_audio(audio_clip_to_add)
+        final_output_path = os.path.join(os.path.dirname(output_path), "final_" + os.path.basename(output_path))
+
+        print("Writing final video file with explicit audio parameters...")
+        final_clip.write_videofile(final_output_path, 
+                                   codec="libx264", 
+                                   audio_codec="aac",
+                                   temp_audiofile='temp-audio.m4a', 
+                                   remove_temp=True,
+                                   audio_bitrate="192k",
+                                   fps=fps)
+
+        print(f"\n✅ Whisper-synced video created successfully: {final_output_path}")
+        return final_output_path
+
+    except Exception as e:
+        print(f"\n❌ An error occurred during the final video creation: {e}")
+        return None
+
+    finally:
+        if video_clip: video_clip.close()
+        if audio_clip_to_add: audio_clip_to_add.close()
+        if final_clip: final_clip.close()
+        kill_ffmpeg_processes()
+
+
+def map_story_to_word_timings(all_word_timings, story_text):
+    print("\n--- Mapping word timings to sentences from STORY variable ---")
+    
+    story_sentences = parse_story(story_text)
+    accurate_sentence_timings = []
+    current_word_index = 0
+    
+    for i, sentence_data in enumerate(story_sentences):
+        num_words_in_sentence = sentence_data['word_count']
+        
+        if current_word_index + num_words_in_sentence > len(all_word_timings):
+            print(f"⚠️ Warning: Mismatch in word count for sentence {i+1}. The STORY text may not match the audio.")
+            print(f"   Sentence: '{sentence_data['text']}'")
+            print(f"   Expected {num_words_in_sentence} words, but only {len(all_word_timings) - current_word_index} remain.")
+            break
+            
+        sentence_words = all_word_timings[current_word_index : current_word_index + num_words_in_sentence]
+        
+        if not sentence_words: continue
+
+        start_time = sentence_words[0]['start']
+        end_time = sentence_words[-1]['end']
+        
+        accurate_sentence_timings.append({
+            'text': sentence_data['text'],
+            'start': start_time,
+            'end': end_time,
+            'duration': end_time - start_time,
+            'words': sentence_words
+        })
+        current_word_index += num_words_in_sentence
+
+    print(f"✅ Successfully created {len(accurate_sentence_timings)} accurate sentence timings.")
+    return accurate_sentence_timings
+
+
+def process_story(client, story_info, base_dir):
+    """
+    Processes a single story: generates assets if they don't exist, then creates a video.
+    """
+    story_name = story_info['name']
+    story_text = story_info['text']
+    print(f"\n\n{'='*20} PROCESSING STORY: {story_name.upper()} {'='*20}")
+
+    # --- Setup story-specific directories ---
+    story_dir = os.path.join(base_dir, story_name)
+    audio_dir = os.path.join(story_dir, "Audio")
+    images_dir = os.path.join(story_dir, "generated_images")
+    os.makedirs(audio_dir, exist_ok=True)
+    os.makedirs(images_dir, exist_ok=True)
+
+    # --- Step 1: Generate or load audio ---
+    # CORRECTED: Path is unique to the story name
+    original_audio_path = os.path.join(audio_dir, f"{story_name}.wav")
+    
+    # CORRECTED: Proper check for file existence and non-zero size.
+    if not os.path.exists(original_audio_path) or os.path.getsize(original_audio_path) == 0:
+        print("--- Audio not found. Generating new audio... ---")
+        # CORRECTED: Passing story_name to generate a uniquely named file.
+        original_audio_path = generate_audio(client, story_name, story_text, audio_dir)
+    else:
+        print(f"--- Using existing audio: {original_audio_path} ---")
+
+    # --- Step 2: Generate or load images ---
+    # CORRECTED: Checks if the specific images directory is empty.
+    if not os.listdir(images_dir):
+        print("\n--- Images not found. Generating new images... ---")
+        story_sentences = parse_story(story_text)
+        generate_images(client, story_sentences, story_text, images_dir)
+    else:
+        print(f"\n--- Using existing images ({len(os.listdir(images_dir))} files) ---")
+
+    # --- Step 3: Get all word timestamps from Whisper ---
+    try:
+        all_word_timings, _ = get_word_timestamps_whisper(original_audio_path)
+        if not all_word_timings:
+            print(f"\n❌ Whisper did not return any word timings for {story_name}. Cannot proceed.")
+            return
+    except Exception as e:
+        print(f"\n❌ Whisper analysis failed for {story_name}: {str(e)}")
+        return
+
+    # --- Step 4: Create accurate sentence timings ---
+    sentence_timings = map_story_to_word_timings(all_word_timings, story_text)
+    
+    # --- Step 5: Create the final video ---
+    video_output_path = os.path.join(story_dir, f"{story_name}_Video_Whisper_Synced.mp4")
+    create_video_with_whisper_timing(
+        original_audio_path,
+        all_word_timings,
+        sentence_timings,
+        images_dir,
+        video_output_path
+    )
+    
+    print(f"\n🎉 Story '{story_name}' processed successfully! Outputs in: {story_dir}")
+
+
+def main():
+    print("=== WHISPER-ENHANCED VIDEO GENERATION (MULTI-STORY) ===")
+    
+    client = initialize_client()
+    base_dir = os.getcwd()  # Outputs will be in the same directory as the script.
+
+    if not STORIES:
+        print("No stories found in the 'STORIES' list. Please add stories to process.")
+        return
+        
+    for story_info in STORIES:
+        process_story(client, story_info, base_dir)
+    
+    print("\n\n🎉 All stories processed successfully!")
+
+
+
+if __name__ == "__main__":
+    main()

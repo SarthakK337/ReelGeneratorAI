@@ -1,0 +1,21 @@
+# AI
+google-genai
+
+# Video / audio
+moviepy
+opencv-python
+numpy
+Pillow
+
+# Transcription & VAD
+openai-whisper
+webrtcvad
+
+# Publishing
+instagrapi
+google-auth-oauthlib
+google-api-python-client
+
+# Utils
+python-dotenv
+psutil

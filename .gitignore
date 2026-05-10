@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+*.ipynb
+
+# Virtual environments
+venv/
+.venv/
+
+# Secrets — NEVER commit
+.env
+secrets.toml
+instagram_session.json
+client_secrets.json
+token.json
+*.pkl
+
+# Generated media outputs (large binary files)
+*.mp4
+*.mp3
+*.wav
+*.png
+*.jpg
+*.jpeg
+
+# Episode output folders (generated at runtime)
+Episode*/
+Viral*/
+Viral_*/
+What*/
+Unknown_Story*/
+Final_Videos/Processed_Videos/
+
+# IDEs / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
